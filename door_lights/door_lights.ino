@@ -53,7 +53,8 @@ String wifiSsid, wifiPass;
 #define DDP_PORT      4048    // standard DDP port that WLED sends to
 #define DDP_TIMEOUT   3000    // ms without WLED data before going back to our own modes
 
-#define DATA_PIN      16      // RX2 -> strip DI (keep this wire short)
+#define DATA_PIN      16      // RX2 -> this board's strip DI (keep this wire short)
+#define DATA_PIN2     17      // TX2 -> the other strip, when one board runs both (one-box setup)
 #define BUTTON_PIN    0       // built-in BOOT button
 #define NUM_SEGMENTS  48      // one 3 m strip: 32 ICs/m / 2 = 16 segments/m x 3 m
 #define NUM_ICS       (NUM_SEGMENTS * 2)  // dual IC: 2 WS2811 chips per segment (RGB + white)
@@ -89,7 +90,9 @@ struct SyncMsg {
 };
 
 CRGB leds[NUM_ICS];
-CRGB ddpColors[NUM_SEGMENTS];   // latest colors from WLED, one per segment
+CRGB leds2[NUM_ICS];            // the other strip, driven only in a one-box setup
+CRGB ddpColors[2 * NUM_SEGMENTS];   // latest colors from WLED, one per segment along the path
+bool ddpFullPath = false;      // true when WLED sends this board the whole path
 unsigned long lastDdp = 0;
 bool ddpEverSeen = false;
 WiFiUDP ddpUdp;
@@ -163,7 +166,8 @@ void readDdp() {
       if (header + dataLen > n) dataLen = n - header;
       for (int i = 0; i + 2 < dataLen; i += 3) {
         uint32_t px = (offset + i) / 3;
-        if (px < NUM_SEGMENTS) {
+        if (px >= NUM_SEGMENTS) ddpFullPath = true;
+        if (px < PATH_LEN) {
           ddpColors[px] = CRGB(buf[header + i], buf[header + i + 1], buf[header + i + 2]);
         }
       }
@@ -236,17 +240,23 @@ void runLocalAnimation() {
 bool startsPath() { return IS_LEADER == LEADER_STARTS_PATH; }
 int pathPos(int s) { return startsPath() ? s : PATH_LEN - 1 - s; }
 
-void render() {
-  bool fromWled = wledActive();
+// Fill one strip's LEDs. isStart = this is the strip where the door path begins.
+void renderStrip(CRGB *out, bool isStart, bool fromWled) {
   for (int s = 0; s < NUM_SEGMENTS; s++) {
     CRGB c;
     uint8_t w = 0;               // brightness for this segment's white LEDs
-    int p = pathPos(s);
+    int p = isStart ? s : PATH_LEN - 1 - s;   // position along the whole door path
     if (fromWled) {
-      // WLED sends the start strip pixels 0..47 and the end strip the rest of the path
-      if (startsPath()) c = ddpColors[s];
-      else if (p >= NUM_SEGMENTS) c = ddpColors[p - NUM_SEGMENTS];
-      else c = CRGB::Black;        // overlap: the start strip already lights this spot
+      if (ddpFullPath) {
+        // WLED sends this board the whole path (one-box setup)
+        c = (isStart || p >= NUM_SEGMENTS) ? ddpColors[p] : CRGB::Black;
+      } else if (isStart) {
+        c = ddpColors[s];
+      } else {
+        // WLED sends the end strip only the rest of the path
+        c = (p >= NUM_SEGMENTS) ? ddpColors[p - NUM_SEGMENTS] : CRGB::Black;
+      }
+      if (!isStart && p < NUM_SEGMENTS) c = CRGB::Black;  // overlap: the start strip lights this spot
     } else if (mode == 0) {
       c = blend(CRGB::Red, CRGB::Green, fadeVal);
     } else if (mode == 2) {
@@ -260,22 +270,33 @@ void render() {
     } else if (mode == 4) {
       c = (((p - bouncePos + 40 * BAND) / BAND) % 2) ? CRGB::Green : CRGB::Red;  // same bands as the chase
     } else if (mode == 3) {
-      c = (((p + 2 * BAND - slowOffset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
+      c = (((p + 6 * BAND - slowOffset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
     } else {
       c = (((p + 6 * BAND - offset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
     }
     int rgbChip = RGB_FIRST ? s * 2     : s * 2 + 1;
     int cctChip = RGB_FIRST ? s * 2 + 1 : s * 2;
-    leds[rgbChip] = c;
-    leds[cctChip] = CRGB(w, w, 0); // warm + cool white (off unless a mode asks for white)
+    out[rgbChip] = c;
+    out[cctChip] = CRGB(w, w, 0); // warm + cool white (off unless a mode asks for white)
   }
+}
+
+void render() {
+  bool fromWled = wledActive();
+  renderStrip(leds, startsPath(), fromWled);
+  // The leader also drives the OTHER strip on DATA_PIN2, for a one-box setup.
+  // With two boards, nothing is wired to that pin, so this does no harm.
+  if (IS_LEADER) renderStrip(leds2, !startsPath(), fromWled);
+
   // Only resend when the colors change (plus once a second to clear any glitch).
   // Fewer frames on the data wire means fewer chances for a stray white flash.
-  static CRGB lastFrame[NUM_ICS];
+  static CRGB lastFrame[2 * NUM_ICS];
   static unsigned long lastShow = 0;
-  if (memcmp(lastFrame, leds, sizeof(leds)) != 0 || millis() - lastShow > 1000) {
+  if (memcmp(lastFrame, leds, sizeof(leds)) != 0 ||
+      memcmp(lastFrame + NUM_ICS, leds2, sizeof(leds2)) != 0 || millis() - lastShow > 1000) {
     FastLED.show();
     memcpy(lastFrame, leds, sizeof(leds));
+    memcpy(lastFrame + NUM_ICS, leds2, sizeof(leds2));
     lastShow = millis();
   }
 }
@@ -326,6 +347,7 @@ void setup() {
   loadSettings();
   // If red and green come out swapped or blue, change RGB to GRB or BRG
   FastLED.addLeds<WS2811, DATA_PIN, RGB>(leds, NUM_ICS);
+  FastLED.addLeds<WS2811, DATA_PIN2, RGB>(leds2, NUM_ICS);
   FastLED.setBrightness(BRIGHTNESS);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   setupRadio();
