@@ -70,8 +70,10 @@ String wifiSsid, wifiPass;
 #define LEADER_STARTS_PATH true   // true = leader's strip is where the path begins; flip if it runs backwards
 #define PATH_LEN  (2 * NUM_SEGMENTS - OVERLAP_SEGMENTS)
 #define BOUNCE_SPEED  CHASE_SPEED  // mode 4: ms per step, same as the chase (lower = faster)
-#define NUM_MODES     5       // 0 = fade, 1 = chase, 2 = breathe, 3 = slow chase, 4 = bounce
-#define ENABLE_MODE_BUTTON false  // false: BOOT switches between chase and bounce only; true: all five modes
+#define NUM_MODES     6       // 0 = fade, 1 = chase, 2 = breathe, 3 = slow chase, 4 = bounce, 5 = red/white/pink chase
+#define ENABLE_MODE_BUTTON false  // false: BOOT cycles chase -> bounce -> red/white/pink; true: all six modes
+#define PINK          CRGB(255, 30, 90)   // mode 5 pink (more blue = cooler pink)
+#define WHITE_LEVEL   160     // mode 5: brightness of the real white LEDs, 0-255 (kept below max to go easy on the 96 W supply)
 
 struct SyncMsg {
   uint8_t magic;    // 0xA5, so stray packets are ignored
@@ -193,7 +195,7 @@ void checkButton() {
   bool now = digitalRead(BUTTON_PIN);
   if (lastButton == HIGH && now == LOW && millis() - lastPress > 250) {  // debounced press
     if (ENABLE_MODE_BUTTON) mode = (mode + 1) % NUM_MODES;
-    else mode = (mode == 1) ? 4 : 1;   // chase <-> bounce
+    else mode = (mode == 1) ? 4 : (mode == 4) ? 5 : 1;   // chase -> bounce -> red/white/pink -> chase
     lastPress = millis();
   }
   lastButton = now;
@@ -202,7 +204,7 @@ void checkButton() {
 void runLocalAnimation() {
   checkButton();
   if (millis() - lastStep >= CHASE_SPEED) {
-    offset = (offset + 1) % (2 * BAND);
+    offset = (offset + 1) % (6 * BAND);   // 6 bands covers both the 2- and 3-color chases
     lastStep = millis();
   }
   if (millis() - lastSlowStep >= SLOW_CHASE_SPEED) {
@@ -234,6 +236,7 @@ void render() {
   bool fromWled = wledActive();
   for (int s = 0; s < NUM_SEGMENTS; s++) {
     CRGB c;
+    uint8_t w = 0;               // brightness for this segment's white LEDs
     int p = pathPos(s);
     if (fromWled) {
       // WLED sends the start strip pixels 0..47 and the end strip the rest of the path
@@ -244,17 +247,23 @@ void render() {
       c = blend(CRGB::Red, CRGB::Green, fadeVal);
     } else if (mode == 2) {
       c = breatheRed ? CRGB(breatheVal, 0, 0) : CRGB(0, breatheVal, 0);
+    } else if (mode == 5) {
+      // Red, white, pink bands chasing around the door; white uses the strip's real white LEDs
+      int band = ((p + 2 * 3 * BAND * 10 - offset) / BAND) % 3;
+      if (band == 0) c = CRGB::Red;
+      else if (band == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
+      else c = PINK;
     } else if (mode == 4) {
       c = (((p - bouncePos + 40 * BAND) / BAND) % 2) ? CRGB::Green : CRGB::Red;  // same bands as the chase
     } else if (mode == 3) {
       c = (((p + 2 * BAND - slowOffset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
     } else {
-      c = (((p + 2 * BAND - offset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
+      c = (((p + 6 * BAND - offset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
     }
     int rgbChip = RGB_FIRST ? s * 2     : s * 2 + 1;
     int cctChip = RGB_FIRST ? s * 2 + 1 : s * 2;
     leds[rgbChip] = c;
-    leds[cctChip] = CRGB::Black;   // keep warm/cool white LEDs off
+    leds[cctChip] = CRGB(w, w, 0); // warm + cool white (off unless a mode asks for white)
   }
   FastLED.show();
 }
