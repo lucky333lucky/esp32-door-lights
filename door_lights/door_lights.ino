@@ -72,7 +72,9 @@ String wifiSsid, wifiPass;
 #define BOUNCE_SPEED  CHASE_SPEED  // mode 4: ms per step, same as the chase (lower = faster)
 #define NUM_MODES     6       // 0 = fade, 1 = chase, 2 = breathe, 3 = slow chase, 4 = bounce, 5 = red/white/pink chase
 #define ENABLE_MODE_BUTTON false  // false: BOOT cycles chase -> bounce -> red/white/pink; true: all six modes
-#define PINK          CRGB(255, 30, 90)   // mode 5 pink (more blue = cooler pink)
+#define PINK          CRGB(255, 0, 12)    // mode 5 pink: red with a touch of blue...
+#define PINK_WHITE    70      // ...softened with the real white LEDs (more = paler pink)
+#define SYNC_PORT     4211    // leader also sends its state over the Wi-Fi network, in case ESP-NOW can't get through
 #define WHITE_LEVEL   160     // mode 5: brightness of the real white LEDs, 0-255 (kept below max to go easy on the 96 W supply)
 
 struct SyncMsg {
@@ -107,6 +109,7 @@ unsigned long lastSend = 0;
 volatile bool gotMsg = false;
 SyncMsg rxMsg;
 unsigned long lastRx = 0;
+WiFiUDP syncUdp;
 
 bool lastButton = HIGH;
 unsigned long lastPress = 0;
@@ -186,6 +189,7 @@ void handleOTA() {
     });
     ArduinoOTA.begin();
     ddpUdp.begin(DDP_PORT);     // start listening for WLED
+    syncUdp.begin(SYNC_PORT);   // leader/follower sync over the network
     otaReady = true;
   }
   if (otaReady) ArduinoOTA.handle();
@@ -252,7 +256,7 @@ void render() {
       int band = ((p + 2 * 3 * BAND * 10 - offset) / BAND) % 3;
       if (band == 0) c = CRGB::Red;
       else if (band == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
-      else c = PINK;
+      else { c = PINK; w = PINK_WHITE; }
     } else if (mode == 4) {
       c = (((p - bouncePos + 40 * BAND) / BAND) % 2) ? CRGB::Green : CRGB::Red;  // same bands as the chase
     } else if (mode == 3) {
@@ -329,9 +333,23 @@ void loop() {
     if (millis() - lastSend >= 20) {           // send state 50x per second
       SyncMsg msg = {0xA5, mode, offset, fadeVal, breatheVal, breatheRed, slowOffset, bouncePos};
       esp_now_send(broadcastAddr, (uint8_t *)&msg, sizeof(msg));
+      if (otaReady) {                          // same message over Wi-Fi, reaches the follower via the router
+        syncUdp.beginPacket(WiFi.broadcastIP(), SYNC_PORT);
+        syncUdp.write((uint8_t *)&msg, sizeof(msg));
+        syncUdp.endPacket();
+      }
       lastSend = millis();
     }
   } else {
+    if (otaReady) {                            // sync message over Wi-Fi
+      int n = syncUdp.parsePacket();
+      while (n > 0) {
+        uint8_t buf[32];
+        int len = syncUdp.read(buf, sizeof(buf));
+        if (len == sizeof(SyncMsg) && buf[0] == 0xA5) { memcpy(&rxMsg, buf, sizeof(SyncMsg)); gotMsg = true; }
+        n = syncUdp.parsePacket();
+      }
+    }
     if (gotMsg) {
       gotMsg = false;
       mode = rxMsg.mode;
