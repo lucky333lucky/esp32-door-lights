@@ -269,7 +269,15 @@ void render() {
     leds[rgbChip] = c;
     leds[cctChip] = CRGB(w, w, 0); // warm + cool white (off unless a mode asks for white)
   }
-  FastLED.show();
+  // Only resend when the colors change (plus once a second to clear any glitch).
+  // Fewer frames on the data wire means fewer chances for a stray white flash.
+  static CRGB lastFrame[NUM_ICS];
+  static unsigned long lastShow = 0;
+  if (memcmp(lastFrame, leds, sizeof(leds)) != 0 || millis() - lastShow > 1000) {
+    FastLED.show();
+    memcpy(lastFrame, leds, sizeof(leds));
+    lastShow = millis();
+  }
 }
 
 // Save the one-time setup values (if any), then load the board's settings
