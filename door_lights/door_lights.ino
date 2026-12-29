@@ -78,8 +78,10 @@ String wifiSsid, wifiPass;
 #define LEADER_STARTS_PATH true   // true = leader's strip is where the path begins; flip if it runs backwards
 #define PATH_LEN  (2 * NUM_SEGMENTS - OVERLAP_SEGMENTS)
 #define BOUNCE_SPEED  CHASE_SPEED  // mode 4: ms per step, same as the chase (lower = faster)
-#define NUM_MODES     7       // 0 = fade, 1 = chase, 2 = breathe, 3 = slow chase, 4 = bounce, 5 = red/white/pink, 6 = red/white/red/pink
-#define ENABLE_MODE_BUTTON false  // false: BOOT cycles chase -> bounce -> red/white/pink -> red/white/red/pink; true: all modes
+#define NUM_MODES     9       // 0 = fade, 1 = chase, 2 = breathe, 3 = slow chase, 4 = bounce, 5 = red/white/pink, 6 = red/white/red/pink,
+                              // 7 = red/white/pink wipe, 8 = red/green wipe
+#define ENABLE_MODE_BUTTON false  // false: BOOT cycles chase -> bounce -> red/white/pink -> red/white/red/pink -> the two wipes; true: all modes
+#define WIPE_SPEED    40      // modes 7-8: ms per segment as a color fills the door (lower = faster; about 3.6 s per pass)
 #define PINK          CRGB(255, 0, 12)    // mode 5 pink: red with a touch of blue...
 #define PINK_WHITE    70      // ...softened with the real white LEDs (more = paler pink)
 #define SYNC_PORT     4211    // leader also sends its state over the Wi-Fi network, in case ESP-NOW can't get through
@@ -96,6 +98,8 @@ struct SyncMsg {
   uint8_t bouncePos;   // mode 4: how far the chase pattern has moved along the path
   uint8_t on;          // 1 = lights on, 0 = off (set from Home Assistant)
   uint8_t bri;         // brightness 1-255 (set from Home Assistant)
+  uint8_t wipePos;     // modes 7-8: how far the new color has filled the path
+  uint8_t wipeStage;   // modes 7-8: which pass we're on (color and direction)
 };
 
 // ---- Home Assistant (MQTT) ----
@@ -103,7 +107,8 @@ struct SyncMsg {
 #define MQTT_RETRY_MS    15000UL     // wait between connection attempts
 const char *EFFECTS[NUM_MODES] = {
   "Red/green fade", "Red/green chase", "Red/green breathe", "Red/green slow chase",
-  "Red/green bounce", "Red, white and pink", "Red, white, red and pink"
+  "Red/green bounce", "Red, white and pink", "Red, white, red and pink",
+  "Red, white and pink wipe", "Red/green wipe"
 };
 bool lightOn = true;
 uint8_t userBri = BRIGHTNESS;
@@ -136,6 +141,9 @@ unsigned long lastSlowStep = 0;
 uint8_t bouncePos = 0;
 int8_t bounceDir = 1;
 unsigned long lastBounceStep = 0;
+uint8_t wipePos = 0;
+uint8_t wipeStage = 0;
+unsigned long lastWipeStep = 0;
 unsigned long lastStep = 0;
 unsigned long lastSend = 0;
 
@@ -234,7 +242,7 @@ void checkButton() {
   bool now = digitalRead(BUTTON_PIN);
   if (lastButton == HIGH && now == LOW && millis() - lastPress > 250) {  // debounced press
     if (ENABLE_MODE_BUTTON) mode = (mode + 1) % NUM_MODES;
-    else mode = (mode == 1) ? 4 : (mode == 4) ? 5 : (mode == 5) ? 6 : 1;   // chase -> bounce -> red/white/pink -> red/white/red/pink
+    else mode = (mode == 1) ? 4 : (mode == 4) ? 5 : (mode == 5) ? 6 : (mode == 6) ? 7 : (mode == 7) ? 8 : 1;   // chase -> bounce -> red/white/pink -> red/white/red/pink -> wipes
     lastPress = millis();
     markChanged();              // let Home Assistant know about the new mode
   }
@@ -257,6 +265,12 @@ void runLocalAnimation() {
     if (next < 0 || next > PATH_LEN) { bounceDir = -bounceDir; next = bouncePos + bounceDir; }
     bouncePos = next;
     lastBounceStep = millis();
+  }
+  // Modes 7-8: a new color fills the door from one end, then the next color fills back from the other end
+  if (millis() - lastWipeStep >= WIPE_SPEED) {
+    wipePos++;
+    if (wipePos > PATH_LEN) { wipePos = 0; wipeStage = (wipeStage + 1) % 6; }
+    lastWipeStep = millis();
   }
   fadeVal = beatsin8(10);     // ~6 s per full fade cycle
 
@@ -305,6 +319,16 @@ void renderStrip(CRGB *out, bool isStart, bool fromWled) {
       if (band == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
       else if (band == 3) { c = PINK; w = PINK_WHITE; }
       else c = CRGB::Red;
+    } else if (mode == 7 || mode == 8) {
+      // Wipes: each pass fills the door with the next color, alternating direction
+      int n = (mode == 7) ? 3 : 2;                      // red, white, pink  /  red, green
+      bool forward = (wipeStage % 2) == 0;
+      bool covered = forward ? (p < wipePos) : (p >= PATH_LEN - wipePos);
+      int idx = covered ? (wipeStage % n) : ((wipeStage + n - 1) % n);
+      if (mode == 8) c = (idx == 0) ? CRGB::Red : CRGB::Green;
+      else if (idx == 0) c = CRGB::Red;
+      else if (idx == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
+      else { c = PINK; w = PINK_WHITE; }
     } else if (mode == 4) {
       c = (((p - bouncePos + 40 * BAND) / BAND) % 2) ? CRGB::Green : CRGB::Red;  // same bands as the chase
     } else if (mode == 3) {
@@ -583,7 +607,7 @@ void loop() {
     runLocalAnimation();
     if (millis() - lastSend >= 20) {           // send state 50x per second
       SyncMsg msg = {0xA5, mode, offset, fadeVal, breatheVal, breatheRed, slowOffset, bouncePos,
-                     (uint8_t)(lightOn ? 1 : 0), userBri};
+                     (uint8_t)(lightOn ? 1 : 0), userBri, wipePos, wipeStage};
       esp_now_send(broadcastAddr, (uint8_t *)&msg, sizeof(msg));
       if (otaReady) {                          // same message over Wi-Fi, reaches the follower via the router
         syncUdp.beginPacket(WiFi.broadcastIP(), SYNC_PORT);
@@ -613,6 +637,8 @@ void loop() {
       bouncePos = rxMsg.bouncePos;
       lightOn = rxMsg.on;
       if (rxMsg.bri > 0) userBri = rxMsg.bri;
+      wipePos = rxMsg.wipePos;
+      wipeStage = rxMsg.wipeStage;
       lastRx = millis();
     } else if (millis() - lastRx > 2000) {
       runLocalAnimation();                     // leader not heard: keep going on our own
