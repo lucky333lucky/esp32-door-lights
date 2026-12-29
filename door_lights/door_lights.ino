@@ -71,8 +71,8 @@ String wifiSsid, wifiPass;
 #define LEADER_STARTS_PATH true   // true = leader's strip is where the path begins; flip if it runs backwards
 #define PATH_LEN  (2 * NUM_SEGMENTS - OVERLAP_SEGMENTS)
 #define BOUNCE_SPEED  CHASE_SPEED  // mode 4: ms per step, same as the chase (lower = faster)
-#define NUM_MODES     6       // 0 = fade, 1 = chase, 2 = breathe, 3 = slow chase, 4 = bounce, 5 = red/white/pink chase
-#define ENABLE_MODE_BUTTON false  // false: BOOT cycles chase -> bounce -> red/white/pink; true: all six modes
+#define NUM_MODES     7       // 0 = fade, 1 = chase, 2 = breathe, 3 = slow chase, 4 = bounce, 5 = red/white/pink, 6 = red/white/red/pink
+#define ENABLE_MODE_BUTTON false  // false: BOOT cycles chase -> bounce -> red/white/pink -> red/white/red/pink; true: all modes
 #define PINK          CRGB(255, 0, 12)    // mode 5 pink: red with a touch of blue...
 #define PINK_WHITE    70      // ...softened with the real white LEDs (more = paler pink)
 #define SYNC_PORT     4211    // leader also sends its state over the Wi-Fi network, in case ESP-NOW can't get through
@@ -203,7 +203,7 @@ void checkButton() {
   bool now = digitalRead(BUTTON_PIN);
   if (lastButton == HIGH && now == LOW && millis() - lastPress > 250) {  // debounced press
     if (ENABLE_MODE_BUTTON) mode = (mode + 1) % NUM_MODES;
-    else mode = (mode == 1) ? 4 : (mode == 4) ? 5 : 1;   // chase -> bounce -> red/white/pink -> chase
+    else mode = (mode == 1) ? 4 : (mode == 4) ? 5 : (mode == 5) ? 6 : 1;   // chase -> bounce -> red/white/pink -> red/white/red/pink
     lastPress = millis();
   }
   lastButton = now;
@@ -212,7 +212,7 @@ void checkButton() {
 void runLocalAnimation() {
   checkButton();
   if (millis() - lastStep >= CHASE_SPEED) {
-    offset = (offset + 1) % (6 * BAND);   // 6 bands covers both the 2- and 3-color chases
+    offset = (offset + 1) % (12 * BAND);  // 12 bands covers the 2-, 3- and 4-band chases
     lastStep = millis();
   }
   if (millis() - lastSlowStep >= SLOW_CHASE_SPEED) {
@@ -267,12 +267,18 @@ void renderStrip(CRGB *out, bool isStart, bool fromWled) {
       if (band == 0) c = CRGB::Red;
       else if (band == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
       else { c = PINK; w = PINK_WHITE; }
+    } else if (mode == 6) {
+      // Red on both sides of each white and each pink: red, white, red, pink, repeating
+      int band = ((p + 24 * BAND - offset) / BAND) % 4;
+      if (band == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
+      else if (band == 3) { c = PINK; w = PINK_WHITE; }
+      else c = CRGB::Red;
     } else if (mode == 4) {
       c = (((p - bouncePos + 40 * BAND) / BAND) % 2) ? CRGB::Green : CRGB::Red;  // same bands as the chase
     } else if (mode == 3) {
       c = (((p + 6 * BAND - slowOffset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
     } else {
-      c = (((p + 6 * BAND - offset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
+      c = (((p + 12 * BAND - offset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
     }
     int rgbChip = RGB_FIRST ? s * 2     : s * 2 + 1;
     int cctChip = RGB_FIRST ? s * 2 + 1 : s * 2;
