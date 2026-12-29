@@ -2,7 +2,7 @@ name: Build and publish firmware
 
 on:
   push:
-    branches: [main]
+    branches: ['**']   # every branch is test-built; only main is published to the boards
   workflow_dispatch:
 
 permissions:
@@ -16,11 +16,11 @@ jobs:
 
       - uses: arduino/setup-arduino-cli@v2
 
-      - name: Install ESP32 core and FastLED
+      - name: Install ESP32 core, FastLED and PubSubClient
         run: |
           arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core install esp32:esp32 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli lib install FastLED
+          arduino-cli lib install FastLED PubSubClient
 
       - name: Compile
         run: |
@@ -31,6 +31,7 @@ jobs:
           echo "${{ github.run_number }}" > version.txt
 
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}

@@ -20,6 +20,11 @@
 // (for example, you unplug the WLED board), it goes back to its own modes after 3 seconds.
 // In WLED: LED Preferences -> output 1 "DDP RGB (network)", Length 48, IP of the START board;
 // output 2 "DDP RGB (network)", Length 48 - OVERLAP_SEGMENTS (42), IP of the END board.
+//
+// HOME ASSISTANT: the leader connects to an MQTT broker and shows up in Home Assistant by itself
+// as "Door Lights" (on/off, brightness, and every mode as an effect). Open http://<leader's IP>/
+// in a browser once to type in the broker address, user name and password; they are saved on
+// the board, not in this repository. The BOOT button and the self-updates work as before.
 
 #include <FastLED.h>
 #include <WiFi.h>
@@ -31,6 +36,8 @@
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
 #include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
 
 // ---- One-time setup values (leave empty in the published firmware) ----
 #define SETUP_WIFI_SSID  ""
@@ -87,7 +94,30 @@ struct SyncMsg {
   uint8_t isRed;    // mode 2 color: 0 = green, 1 = red
   uint8_t slowOffset;
   uint8_t bouncePos;   // mode 4: how far the chase pattern has moved along the path
+  uint8_t on;          // 1 = lights on, 0 = off (set from Home Assistant)
+  uint8_t bri;         // brightness 1-255 (set from Home Assistant)
 };
+
+// ---- Home Assistant (MQTT) ----
+#define MQTT_BASE        "door_lights"
+#define MQTT_RETRY_MS    15000UL     // wait between connection attempts
+const char *EFFECTS[NUM_MODES] = {
+  "Red/green fade", "Red/green chase", "Red/green breathe", "Red/green slow chase",
+  "Red/green bounce", "Red, white and pink", "Red, white, red and pink"
+};
+bool lightOn = true;
+uint8_t userBri = BRIGHTNESS;
+String mqttHost, mqttUser, mqttPass;
+uint16_t mqttPort = 1883;
+WiFiClient mqttNet;
+PubSubClient mqtt(mqttNet);
+WebServer web(80);
+unsigned long lastMqttTry = 0;
+unsigned long mqttRetryMs = MQTT_RETRY_MS;
+bool stateDirty = true;      // state needs publishing to Home Assistant
+bool saveDirty = false;      // on/off, brightness and mode need saving on the board
+unsigned long lastChange = 0;
+void markChanged() { stateDirty = true; saveDirty = true; lastChange = millis(); }
 
 CRGB leds[NUM_ICS];
 CRGB leds2[NUM_ICS];            // the other strip, driven only in a one-box setup
@@ -194,6 +224,7 @@ void handleOTA() {
     ArduinoOTA.begin();
     ddpUdp.begin(DDP_PORT);     // start listening for WLED
     syncUdp.begin(SYNC_PORT);   // leader/follower sync over the network
+    if (IS_LEADER) startWebSetup();   // Home Assistant setup page
     otaReady = true;
   }
   if (otaReady) ArduinoOTA.handle();
@@ -205,6 +236,7 @@ void checkButton() {
     if (ENABLE_MODE_BUTTON) mode = (mode + 1) % NUM_MODES;
     else mode = (mode == 1) ? 4 : (mode == 4) ? 5 : (mode == 5) ? 6 : 1;   // chase -> bounce -> red/white/pink -> red/white/red/pink
     lastPress = millis();
+    markChanged();              // let Home Assistant know about the new mode
   }
   lastButton = now;
 }
@@ -298,8 +330,13 @@ void render() {
   // Fewer frames on the data wire means fewer chances for a stray white flash.
   static CRGB lastFrame[2 * NUM_ICS];
   static unsigned long lastShow = 0;
+  static uint8_t lastBri = 255;
+  uint8_t bri = lightOn ? userBri : 0;     // off = everything dark, including the white LEDs
   if (memcmp(lastFrame, leds, sizeof(leds)) != 0 ||
-      memcmp(lastFrame + NUM_ICS, leds2, sizeof(leds2)) != 0 || millis() - lastShow > 1000) {
+      memcmp(lastFrame + NUM_ICS, leds2, sizeof(leds2)) != 0 || bri != lastBri ||
+      millis() - lastShow > 1000) {
+    FastLED.setBrightness(bri);
+    lastBri = bri;
     FastLED.show();
     memcpy(lastFrame, leds, sizeof(leds));
     memcpy(lastFrame + NUM_ICS, leds2, sizeof(leds2));
@@ -319,7 +356,180 @@ void loadSettings() {
   wifiSsid = prefs.getString("ssid", "");
   wifiPass = prefs.getString("pass", "");
   isLeader = prefs.getBool("leader", true);
+  mqttHost = prefs.getString("mqttHost", "");
+  mqttPort = prefs.getUShort("mqttPort", 1883);
+  mqttUser = prefs.getString("mqttUser", "");
+  mqttPass = prefs.getString("mqttPass", "");
+  lightOn  = prefs.getBool("on", true);
+  userBri  = prefs.getUChar("bri", BRIGHTNESS);
+  if (userBri == 0) userBri = BRIGHTNESS;
+  uint8_t savedMode = prefs.getUChar("mode", 1);
+  mode = (savedMode < NUM_MODES) ? savedMode : 1;
   prefs.end();
+}
+
+// Remember on/off, brightness and mode across power cuts (written a few seconds after a change)
+void saveLightState() {
+  if (!saveDirty || millis() - lastChange < 5000) return;
+  Preferences prefs;
+  prefs.begin("lights", false);
+  prefs.putBool("on", lightOn);
+  prefs.putUChar("bri", userBri);
+  prefs.putUChar("mode", mode);
+  prefs.end();
+  saveDirty = false;
+}
+
+// ---- Home Assistant over MQTT (leader only) ----
+// Small helpers to read the JSON that Home Assistant sends, e.g.
+// {"state":"ON","brightness":180,"effect":"Red/green chase"}
+String jsonString(const String &msg, const char *key) {
+  String k = String("\"") + key + "\"";
+  int i = msg.indexOf(k);
+  if (i < 0) return "";
+  i = msg.indexOf(':', i + k.length());
+  if (i < 0) return "";
+  i = msg.indexOf('"', i);
+  if (i < 0) return "";
+  int j = msg.indexOf('"', i + 1);
+  return (j < 0) ? "" : msg.substring(i + 1, j);
+}
+
+long jsonNumber(const String &msg, const char *key) {
+  String k = String("\"") + key + "\"";
+  int i = msg.indexOf(k);
+  if (i < 0) return -1;
+  i = msg.indexOf(':', i + k.length());
+  if (i < 0) return -1;
+  return msg.substring(i + 1).toInt();
+}
+
+void onMqttMessage(char *topic, byte *payload, unsigned int len) {
+  String msg;
+  msg.reserve(len);
+  for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
+
+  String state = jsonString(msg, "state");
+  if (state == "ON") lightOn = true;
+  else if (state == "OFF") lightOn = false;
+
+  long b = jsonNumber(msg, "brightness");
+  if (b > 0) userBri = (b > 255) ? 255 : (uint8_t)b;
+
+  String fx = jsonString(msg, "effect");
+  for (uint8_t m = 0; m < NUM_MODES; m++) {
+    if (fx == EFFECTS[m]) { mode = m; break; }
+  }
+  markChanged();
+}
+
+void publishDiscovery() {
+  String d = "{\"name\":null,\"unique_id\":\"door_lights\",\"icon\":\"mdi:door\","
+             "\"schema\":\"json\",\"command_topic\":\"" MQTT_BASE "/set\","
+             "\"state_topic\":\"" MQTT_BASE "/state\",\"availability_topic\":\"" MQTT_BASE "/status\","
+             "\"brightness\":true,\"supported_color_modes\":[\"brightness\"],\"effect\":true,\"effect_list\":[";
+  for (uint8_t m = 0; m < NUM_MODES; m++) {
+    if (m) d += ",";
+    d += "\""; d += EFFECTS[m]; d += "\"";
+  }
+  d += "],\"device\":{\"identifiers\":[\"door_lights\"],\"name\":\"Door Lights\","
+       "\"manufacturer\":\"DIY\",\"model\":\"ESP32 + WS2811 strips\",\"sw_version\":\"v";
+  d += String(FW_VERSION);
+  d += "\"}}";
+  mqtt.publish("homeassistant/light/" MQTT_BASE "/config", d.c_str(), true);
+}
+
+void publishState() {
+  String s = "{\"state\":\"";
+  s += lightOn ? "ON" : "OFF";
+  s += "\",\"color_mode\":\"brightness\",\"brightness\":";
+  s += String(userBri);
+  s += ",\"effect\":\"";
+  s += EFFECTS[mode < NUM_MODES ? mode : 1];
+  s += "\"}";
+  if (mqtt.publish(MQTT_BASE "/state", s.c_str(), true)) stateDirty = false;
+}
+
+void handleMqtt() {
+  if (!IS_LEADER || mqttHost.length() == 0 || WiFi.status() != WL_CONNECTED) return;
+  if (!mqtt.connected()) {
+    if (lastMqttTry != 0 && millis() - lastMqttTry < mqttRetryMs) return;
+    lastMqttTry = millis();
+    mqtt.setServer(mqttHost.c_str(), mqttPort);
+    mqtt.setBufferSize(1024);
+    mqtt.setCallback(onMqttMessage);
+    mqtt.setSocketTimeout(5);    // seconds to wait for the broker to answer
+    bool ok = mqtt.connect("door-lights", mqttUser.c_str(), mqttPass.c_str(),
+                           MQTT_BASE "/status", 0, true, "offline");
+    if (!ok) {
+      // Each failed try can pause the lights for a moment, so wait longer between tries
+      mqttRetryMs = (mqttRetryMs >= 300000UL) ? 300000UL : mqttRetryMs * 2;
+      return;
+    }
+    mqttRetryMs = MQTT_RETRY_MS;
+    mqtt.publish(MQTT_BASE "/status", "online", true);
+    publishDiscovery();
+    mqtt.subscribe(MQTT_BASE "/set");
+    stateDirty = true;
+  }
+  mqtt.loop();
+  if (stateDirty) publishState();
+}
+
+// ---- Setup page for Home Assistant (http://<leader's IP>/) ----
+String htmlEscape(const String &s) {
+  String o;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') o += "&amp;";
+    else if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+void sendSetupPage(const char *note) {
+  String p = "<!DOCTYPE html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>"
+             "<title>Door Lights</title><style>body{font-family:sans-serif;max-width:420px;margin:24px auto;padding:0 16px}"
+             "label{display:block;margin-top:12px}input{width:100%;padding:8px;font-size:16px;box-sizing:border-box}"
+             "button{margin-top:16px;padding:10px 16px;font-size:16px}.s{color:#555}</style></head><body>"
+             "<h2>Door Lights</h2>";
+  if (note && note[0]) { p += "<p><b>"; p += note; p += "</b></p>"; }
+  p += "<p class=s>Firmware v" + String(FW_VERSION) + " &middot; Home Assistant: ";
+  p += mqtt.connected() ? "connected" : (mqttHost.length() ? "not connected" : "not set up");
+  p += "</p><form method=POST action=/save>"
+       "<label>MQTT broker address<input name=host value=\"" + htmlEscape(mqttHost) + "\" placeholder=192.168.1.50></label>"
+       "<label>Port<input name=port value=\"" + String(mqttPort) + "\"></label>"
+       "<label>User name<input name=user value=\"" + htmlEscape(mqttUser) + "\" autocomplete=off></label>"
+       "<label>Password<input name=pass type=password autocomplete=new-password placeholder=\"";
+  p += mqttPass.length() ? "(saved - leave empty to keep)" : "";
+  p += "\"></label><button>Save</button></form></body></html>";
+  web.send(200, "text/html", p);
+}
+
+void startWebSetup() {
+  web.on("/", HTTP_GET, []() { sendSetupPage(""); });
+  web.on("/save", HTTP_POST, []() {
+    Preferences prefs;
+    prefs.begin("lights", false);
+    mqttHost = web.arg("host"); mqttHost.trim();
+    long port = web.arg("port").toInt();
+    mqttPort = (port > 0 && port < 65536) ? (uint16_t)port : 1883;
+    mqttUser = web.arg("user"); mqttUser.trim();
+    if (web.arg("pass").length() > 0) mqttPass = web.arg("pass");
+    prefs.putString("mqttHost", mqttHost);
+    prefs.putUShort("mqttPort", mqttPort);
+    prefs.putString("mqttUser", mqttUser);
+    prefs.putString("mqttPass", mqttPass);
+    prefs.end();
+    mqtt.disconnect();
+    lastMqttTry = 0;               // try the new settings right away
+    mqttRetryMs = MQTT_RETRY_MS;
+    sendSetupPage("Saved. Reload this page in a few seconds to see if it connected.");
+  });
+  web.begin();
 }
 
 // Check GitHub for newer firmware and install it (the board restarts afterward)
@@ -354,7 +564,7 @@ void setup() {
   // If red and green come out swapped or blue, change RGB to GRB or BRG
   FastLED.addLeds<WS2811, DATA_PIN, RGB>(leds, NUM_ICS);
   FastLED.addLeds<WS2811, DATA_PIN2, RGB>(leds2, NUM_ICS);
-  FastLED.setBrightness(BRIGHTNESS);
+  FastLED.setBrightness(lightOn ? userBri : 0);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   setupRadio();
 }
@@ -363,11 +573,17 @@ void loop() {
   handleOTA();
   checkForUpdate();
   if (otaReady) readDdp();
+  if (IS_LEADER && otaReady) {
+    web.handleClient();
+    handleMqtt();
+    saveLightState();
+  }
 
   if (IS_LEADER) {
     runLocalAnimation();
     if (millis() - lastSend >= 20) {           // send state 50x per second
-      SyncMsg msg = {0xA5, mode, offset, fadeVal, breatheVal, breatheRed, slowOffset, bouncePos};
+      SyncMsg msg = {0xA5, mode, offset, fadeVal, breatheVal, breatheRed, slowOffset, bouncePos,
+                     (uint8_t)(lightOn ? 1 : 0), userBri};
       esp_now_send(broadcastAddr, (uint8_t *)&msg, sizeof(msg));
       if (otaReady) {                          // same message over Wi-Fi, reaches the follower via the router
         syncUdp.beginPacket(WiFi.broadcastIP(), SYNC_PORT);
@@ -395,6 +611,8 @@ void loop() {
       breatheRed = rxMsg.isRed;
       slowOffset = rxMsg.slowOffset;
       bouncePos = rxMsg.bouncePos;
+      lightOn = rxMsg.on;
+      if (rxMsg.bri > 0) userBri = rxMsg.bri;
       lastRx = millis();
     } else if (millis() - lastRx > 2000) {
       runLocalAnimation();                     // leader not heard: keep going on our own
