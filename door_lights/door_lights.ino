@@ -100,6 +100,7 @@ struct SyncMsg {
   uint8_t bri;         // brightness 1-255 (set from Home Assistant)
   uint8_t wipePos;     // modes 7-8: how far the new color has filled the path
   uint8_t wipeStage;   // modes 7-8: which pass we're on (color and direction)
+  uint8_t updateSeq;   // goes up by one each time "Update now" is pressed in Home Assistant
 };
 
 // ---- Home Assistant (MQTT) ----
@@ -123,6 +124,17 @@ bool stateDirty = true;      // state needs publishing to Home Assistant
 bool saveDirty = false;      // on/off, brightness and mode need saving on the board
 unsigned long lastChange = 0;
 void markChanged() { stateDirty = true; saveDirty = true; lastChange = millis(); }
+
+// ---- Update health (shown on the board's web page and in Home Assistant) ----
+#define UPDATE_FAILS_BEFORE_RESTART 3        // failed checks in a row before the board restarts itself
+#define MIN_UPTIME_BEFORE_RESTART (60UL * 60UL * 1000UL)   // never restart more than about once an hour
+uint8_t updateSeq = 0;
+bool seenUpdateSeq = false;
+bool forceUpdateCheck = false;
+unsigned long lastCheckAt = 0;       // millis() of the last finished check, 0 = none yet
+String lastCheckResult = "not checked yet";
+uint8_t failsInARow = 0;
+unsigned long lastHealthPublish = 0;
 
 CRGB leds[NUM_ICS];
 CRGB leds2[NUM_ICS];            // the other strip, driven only in a one-box setup
@@ -232,7 +244,7 @@ void handleOTA() {
     ArduinoOTA.begin();
     ddpUdp.begin(DDP_PORT);     // start listening for WLED
     syncUdp.begin(SYNC_PORT);   // leader/follower sync over the network
-    if (IS_LEADER) startWebSetup();   // Home Assistant setup page
+    startWebSetup();            // health page (and, on the leader, the Home Assistant setup)
     otaReady = true;
   }
   if (otaReady) ArduinoOTA.handle();
@@ -433,6 +445,16 @@ void onMqttMessage(char *topic, byte *payload, unsigned int len) {
   msg.reserve(len);
   for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
 
+  if (String(topic) == MQTT_BASE "/cmd") {
+    if (msg == "update") {               // "Update now" button in Home Assistant
+      forceUpdateCheck = true;
+      updateSeq++;                       // tells the other board to check too
+      lastCheckResult = "checking now...";
+      stateDirty = true;
+    }
+    return;
+  }
+
   String state = jsonString(msg, "state");
   if (state == "ON") lightOn = true;
   else if (state == "OFF") lightOn = false;
@@ -461,6 +483,24 @@ void publishDiscovery() {
   d += String(FW_VERSION);
   d += "\"}}";
   mqtt.publish("homeassistant/light/" MQTT_BASE "/config", d.c_str(), true);
+
+  const char *dev = ",\"availability_topic\":\"" MQTT_BASE "/status\",\"device\":{\"identifiers\":[\"door_lights\"]}}";
+  String b = "{\"name\":\"Update now\",\"unique_id\":\"door_lights_update\",\"icon\":\"mdi:update\","
+             "\"entity_category\":\"config\",\"command_topic\":\"" MQTT_BASE "/cmd\",\"payload_press\":\"update\"";
+  b += dev;
+  mqtt.publish("homeassistant/button/" MQTT_BASE "_update/config", b.c_str(), true);
+
+  String u = "{\"name\":\"Update status\",\"unique_id\":\"door_lights_update_status\",\"icon\":\"mdi:cloud-download\","
+             "\"entity_category\":\"diagnostic\",\"state_topic\":\"" MQTT_BASE "/health\","
+             "\"value_template\":\"{{ value_json.update }}\"";
+  u += dev;
+  mqtt.publish("homeassistant/sensor/" MQTT_BASE "_update_status/config", u.c_str(), true);
+
+  String r = "{\"name\":\"Wi-Fi signal\",\"unique_id\":\"door_lights_rssi\",\"device_class\":\"signal_strength\","
+             "\"unit_of_measurement\":\"dBm\",\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\","
+             "\"state_topic\":\"" MQTT_BASE "/health\",\"value_template\":\"{{ value_json.rssi }}\"";
+  r += dev;
+  mqtt.publish("homeassistant/sensor/" MQTT_BASE "_rssi/config", r.c_str(), true);
 }
 
 void publishState() {
@@ -494,10 +534,26 @@ void handleMqtt() {
     mqtt.publish(MQTT_BASE "/status", "online", true);
     publishDiscovery();
     mqtt.subscribe(MQTT_BASE "/set");
+    mqtt.subscribe(MQTT_BASE "/cmd");
+    lastHealthPublish = 0;
     stateDirty = true;
   }
   mqtt.loop();
-  if (stateDirty) publishState();
+  if (stateDirty) { publishState(); publishHealth(); }
+  if (millis() - lastHealthPublish > 60000UL || lastHealthPublish == 0) publishHealth();
+}
+
+String jsonSafe(String t) { t.replace("\\", "/"); t.replace("\"", "'"); return t; }
+
+void publishHealth() {
+  String h = "{\"update\":\"";
+  h += jsonSafe(lastCheckResult);
+  h += "\",\"rssi\":";
+  h += String(WiFi.RSSI());
+  h += ",\"fw\":";
+  h += String(FW_VERSION);
+  h += "}";
+  if (mqtt.publish(MQTT_BASE "/health", h.c_str(), true)) lastHealthPublish = millis();
 }
 
 // ---- Setup page for Home Assistant (http://<leader's IP>/) ----
@@ -521,9 +577,21 @@ void sendSetupPage(const char *note) {
              "button{margin-top:16px;padding:10px 16px;font-size:16px}.s{color:#555}</style></head><body>"
              "<h2>Door Lights</h2>";
   if (note && note[0]) { p += "<p><b>"; p += note; p += "</b></p>"; }
-  p += "<p class=s>Firmware v" + String(FW_VERSION) + " &middot; Home Assistant: ";
-  p += mqtt.connected() ? "connected" : (mqttHost.length() ? "not connected" : "not set up");
-  p += "</p><form method=POST action=/save>"
+  p += "<p class=s>Firmware v" + String(FW_VERSION) + " &middot; ";
+  p += IS_LEADER ? "lead board" : "second board";
+  if (IS_LEADER) {
+    p += " &middot; Home Assistant: ";
+    p += mqtt.connected() ? "connected" : (mqttHost.length() ? "not connected" : "not set up");
+  }
+  p += "</p><h3>Health</h3><p class=s>";
+  p += "Last update check: " + htmlEscape(lastCheckResult);
+  if (lastCheckAt) p += " (" + String((millis() - lastCheckAt) / 60000UL) + " min ago)";
+  p += "<br>Failed checks in a row: " + String(failsInARow);
+  p += "<br>Wi-Fi signal: " + String(WiFi.RSSI()) + " dBm (above -67 is good, below -75 is weak)";
+  p += "<br>Free memory: " + String(ESP.getFreeHeap() / 1024) + " KB, largest block " + String(ESP.getMaxAllocHeap() / 1024) + " KB";
+  p += "<br>Running for: " + String(millis() / 3600000UL) + " h " + String((millis() / 60000UL) % 60) + " min</p>";
+  if (!IS_LEADER) { p += "</body></html>"; web.send(200, "text/html", p); return; }
+  p += "<h3>Home Assistant</h3><form method=POST action=/save>"
        "<label>MQTT broker address<input name=host value=\"" + htmlEscape(mqttHost) + "\" placeholder=192.168.1.50></label>"
        "<label>Port<input name=port value=\"" + String(mqttPort) + "\"></label>"
        "<label>User name<input name=user value=\"" + htmlEscape(mqttUser) + "\" autocomplete=off></label>"
@@ -536,6 +604,7 @@ void sendSetupPage(const char *note) {
 void startWebSetup() {
   web.on("/", HTTP_GET, []() { sendSetupPage(""); });
   web.on("/save", HTTP_POST, []() {
+    if (!IS_LEADER) { web.send(404, "text/plain", "Not found"); return; }
     Preferences prefs;
     prefs.begin("lights", false);
     mqttHost = web.arg("host"); mqttHost.trim();
@@ -559,10 +628,24 @@ void startWebSetup() {
 // Check GitHub for newer firmware and install it (the board restarts afterward)
 unsigned long lastUpdateCheck = 0;
 bool firstCheckDone = false;
+void noteCheck(bool ok, const String &result) {
+  lastCheckAt = millis();
+  lastCheckResult = result;
+  failsInARow = ok ? 0 : failsInARow + 1;
+  stateDirty = true;                    // send the new status to Home Assistant
+  // Repeated failures usually mean the board is short on memory for the secure connection.
+  // A restart clears that; the next check runs 30 s after starting.
+  if (failsInARow >= UPDATE_FAILS_BEFORE_RESTART && millis() > MIN_UPTIME_BEFORE_RESTART) {
+    delay(200);
+    ESP.restart();
+  }
+}
+
 void checkForUpdate() {
   if (WiFi.status() != WL_CONNECTED) return;
   unsigned long wait = firstCheckDone ? UPDATE_CHECK_MS : 30000UL;   // first check 30 s after start
-  if (millis() - lastUpdateCheck < wait) return;
+  if (!forceUpdateCheck && millis() - lastUpdateCheck < wait) return;
+  forceUpdateCheck = false;
   lastUpdateCheck = millis();
   firstCheckDone = true;
 
@@ -571,16 +654,25 @@ void checkForUpdate() {
   HTTPClient http;
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(8000);
-  if (!http.begin(client, UPDATE_URL_BASE "version.txt")) return;
+  if (!http.begin(client, UPDATE_URL_BASE "version.txt")) { noteCheck(false, "could not start the check"); return; }
   int code = http.GET();
-  long latest = (code == 200) ? http.getString().toInt() : 0;
+  String body = (code == 200) ? http.getString() : "";
   http.end();
-  if (latest <= FW_VERSION) return;
+  if (code != 200) {
+    noteCheck(false, code < 0 ? "could not reach GitHub (" + HTTPClient::errorToString(code) + ")"
+                              : "GitHub answered " + String(code));
+    return;
+  }
+  long latest = body.toInt();
+  if (latest <= FW_VERSION) { noteCheck(true, "up to date (latest is v" + String(latest) + ")"); return; }
 
   FastLED.clear(true);                    // lights off while the new firmware downloads
   httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   httpUpdate.rebootOnUpdate(true);
-  httpUpdate.update(client, UPDATE_URL_BASE "firmware.bin");
+  t_httpUpdate_return r = httpUpdate.update(client, UPDATE_URL_BASE "firmware.bin");
+  // Only reached if the update did not install (a good update restarts the board)
+  if (r == HTTP_UPDATE_FAILED) noteCheck(false, "v" + String(latest) + " download failed (" + httpUpdate.getLastErrorString() + ")");
+  else noteCheck(true, "no update installed");
 }
 
 void setup() {
@@ -597,8 +689,8 @@ void loop() {
   handleOTA();
   checkForUpdate();
   if (otaReady) readDdp();
+  if (otaReady) web.handleClient();
   if (IS_LEADER && otaReady) {
-    web.handleClient();
     handleMqtt();
     saveLightState();
   }
@@ -607,7 +699,7 @@ void loop() {
     runLocalAnimation();
     if (millis() - lastSend >= 20) {           // send state 50x per second
       SyncMsg msg = {0xA5, mode, offset, fadeVal, breatheVal, breatheRed, slowOffset, bouncePos,
-                     (uint8_t)(lightOn ? 1 : 0), userBri, wipePos, wipeStage};
+                     (uint8_t)(lightOn ? 1 : 0), userBri, wipePos, wipeStage, updateSeq};
       esp_now_send(broadcastAddr, (uint8_t *)&msg, sizeof(msg));
       if (otaReady) {                          // same message over Wi-Fi, reaches the follower via the router
         syncUdp.beginPacket(WiFi.broadcastIP(), SYNC_PORT);
@@ -639,6 +731,10 @@ void loop() {
       if (rxMsg.bri > 0) userBri = rxMsg.bri;
       wipePos = rxMsg.wipePos;
       wipeStage = rxMsg.wipeStage;
+      // "Update now" pressed on the leader: check GitHub right away (ignore the first message after start)
+      if (seenUpdateSeq && rxMsg.updateSeq != updateSeq) forceUpdateCheck = true;
+      updateSeq = rxMsg.updateSeq;
+      seenUpdateSeq = true;
       lastRx = millis();
     } else if (millis() - lastRx > 2000) {
       runLocalAnimation();                     // leader not heard: keep going on our own
