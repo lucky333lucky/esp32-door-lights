@@ -78,9 +78,9 @@ String wifiSsid, wifiPass;
 #define LEADER_STARTS_PATH true   // true = leader's strip is where the path begins; flip if it runs backwards
 #define PATH_LEN  (2 * NUM_SEGMENTS - OVERLAP_SEGMENTS)
 #define BOUNCE_SPEED  CHASE_SPEED  // mode 4: ms per step, same as the chase (lower = faster)
-#define NUM_MODES     9       // 0 = fade, 1 = chase, 2 = breathe, 3 = slow chase, 4 = bounce, 5 = red/white/pink, 6 = red/white/red/pink,
-                              // 7 = red/white/pink wipe, 8 = red/green wipe
-#define ENABLE_MODE_BUTTON false  // false: BOOT cycles chase -> bounce -> red/white/pink -> red/white/red/pink -> the two wipes; true: all modes
+#define NUM_MODES     10      // 5 = red/white/pink, 6 = red/white/red/pink, 7 = red/white/pink wipe, 9 = rainbow
+                              // (0-4 and 8 were the red/green modes, now removed; their numbers stay unused)
+#define RAINBOW_SPEED 80      // mode 9: ms per small color step (lower = faster; about 20 s per full trip around the color wheel)
 #define WIPE_SPEED    40      // modes 7-8: ms per segment as a color fills the door (lower = faster; about 3.6 s per pass)
 #define PINK          CRGB(255, 0, 12)    // mode 5 pink: red with a touch of blue...
 #define PINK_WHITE    70      // ...softened with the real white LEDs (more = paler pink)
@@ -101,6 +101,7 @@ struct SyncMsg {
   uint8_t wipePos;     // modes 7-8: how far the new color has filled the path
   uint8_t wipeStage;   // modes 7-8: which pass we're on (color and direction)
   uint8_t updateSeq;   // goes up by one each time "Update now" is pressed in Home Assistant
+  uint8_t hue;         // mode 9: where the rainbow is on the color wheel
 };
 
 // ---- Home Assistant (MQTT) ----
@@ -109,8 +110,11 @@ struct SyncMsg {
 const char *EFFECTS[NUM_MODES] = {
   "Red/green fade", "Red/green chase", "Red/green breathe", "Red/green slow chase",
   "Red/green bounce", "Red, white and pink", "Red, white, red and pink",
-  "Red, white and pink wipe", "Red/green wipe"
+  "Red, white and pink wipe", "Red/green wipe", "Rainbow"
 };
+// Modes that are offered (by the BOOT button and in Home Assistant)
+bool modeEnabled(uint8_t m) { return m == 9 || m == 5 || m == 6 || m == 7; }
+
 bool lightOn = true;
 uint8_t userBri = BRIGHTNESS;
 String mqttHost, mqttUser, mqttPass;
@@ -143,7 +147,9 @@ bool ddpFullPath = false;      // true when WLED sends this board the whole path
 unsigned long lastDdp = 0;
 bool ddpEverSeen = false;
 WiFiUDP ddpUdp;
-uint8_t mode = 1;             // starting mode
+uint8_t mode = 9;             // starting mode: rainbow
+uint8_t hue = 0;
+unsigned long lastHueStep = 0;
 uint8_t offset = 0;
 uint8_t fadeVal = 0;
 uint8_t breatheVal = 0;
@@ -253,8 +259,7 @@ void handleOTA() {
 void checkButton() {
   bool now = digitalRead(BUTTON_PIN);
   if (lastButton == HIGH && now == LOW && millis() - lastPress > 250) {  // debounced press
-    if (ENABLE_MODE_BUTTON) mode = (mode + 1) % NUM_MODES;
-    else mode = (mode == 1) ? 4 : (mode == 4) ? 5 : (mode == 5) ? 6 : (mode == 6) ? 7 : (mode == 7) ? 8 : 1;   // chase -> bounce -> red/white/pink -> red/white/red/pink -> wipes
+    mode = (mode == 9) ? 5 : (mode == 5) ? 6 : (mode == 6) ? 7 : 9;   // rainbow -> red/white/pink -> red/white/red/pink -> wipe
     lastPress = millis();
     markChanged();              // let Home Assistant know about the new mode
   }
@@ -284,6 +289,8 @@ void runLocalAnimation() {
     if (wipePos > PATH_LEN) { wipePos = 0; wipeStage = (wipeStage + 1) % 6; }
     lastWipeStep = millis();
   }
+  // Mode 9: slowly turn the rainbow around the color wheel
+  if (millis() - lastHueStep >= RAINBOW_SPEED) { hue++; lastHueStep = millis(); }
   fadeVal = beatsin8(10);     // ~6 s per full fade cycle
 
   // Mode 2: off -> full green -> off -> full red -> off ...
@@ -315,10 +322,6 @@ void renderStrip(CRGB *out, bool isStart, bool fromWled) {
         c = (p >= NUM_SEGMENTS) ? ddpColors[p - NUM_SEGMENTS] : CRGB::Black;
       }
       if (!isStart && p < NUM_SEGMENTS) c = CRGB::Black;  // overlap: the start strip lights this spot
-    } else if (mode == 0) {
-      c = blend(CRGB::Red, CRGB::Green, fadeVal);
-    } else if (mode == 2) {
-      c = breatheRed ? CRGB(breatheVal, 0, 0) : CRGB(0, breatheVal, 0);
     } else if (mode == 5) {
       // Red, white, pink bands chasing around the door; white uses the strip's real white LEDs
       int band = ((p + 2 * 3 * BAND * 10 - offset) / BAND) % 3;
@@ -331,22 +334,18 @@ void renderStrip(CRGB *out, bool isStart, bool fromWled) {
       if (band == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
       else if (band == 3) { c = PINK; w = PINK_WHITE; }
       else c = CRGB::Red;
-    } else if (mode == 7 || mode == 8) {
+    } else if (mode == 7) {
       // Wipes: each pass fills the door with the next color, alternating direction
-      int n = (mode == 7) ? 3 : 2;                      // red, white, pink  /  red, green
+      int n = 3;                                        // red, white, pink
       bool forward = (wipeStage % 2) == 0;
       bool covered = forward ? (p < wipePos) : (p >= PATH_LEN - wipePos);
       int idx = covered ? (wipeStage % n) : ((wipeStage + n - 1) % n);
-      if (mode == 8) c = (idx == 0) ? CRGB::Red : CRGB::Green;
-      else if (idx == 0) c = CRGB::Red;
+      if (idx == 0) c = CRGB::Red;
       else if (idx == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
       else { c = PINK; w = PINK_WHITE; }
-    } else if (mode == 4) {
-      c = (((p - bouncePos + 40 * BAND) / BAND) % 2) ? CRGB::Green : CRGB::Red;  // same bands as the chase
-    } else if (mode == 3) {
-      c = (((p + 6 * BAND - slowOffset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
     } else {
-      c = (((p + 12 * BAND - offset) / BAND) % 2) ? CRGB::Green : CRGB::Red;
+      // Rainbow: the whole color wheel spread once around the door, slowly flowing
+      c = CHSV(hue + (p * 256) / PATH_LEN, 255, 255);
     }
     int rgbChip = RGB_FIRST ? s * 2     : s * 2 + 1;
     int cctChip = RGB_FIRST ? s * 2 + 1 : s * 2;
@@ -400,7 +399,7 @@ void loadSettings() {
   userBri  = prefs.getUChar("bri", BRIGHTNESS);
   if (userBri == 0) userBri = BRIGHTNESS;
   uint8_t savedMode = prefs.getUChar("mode", 1);
-  mode = (savedMode < NUM_MODES) ? savedMode : 1;
+  mode = (savedMode < NUM_MODES && modeEnabled(savedMode)) ? savedMode : 9;
   prefs.end();
 }
 
@@ -464,7 +463,7 @@ void onMqttMessage(char *topic, byte *payload, unsigned int len) {
 
   String fx = jsonString(msg, "effect");
   for (uint8_t m = 0; m < NUM_MODES; m++) {
-    if (fx == EFFECTS[m]) { mode = m; break; }
+    if (modeEnabled(m) && fx == EFFECTS[m]) { mode = m; break; }
   }
   markChanged();
 }
@@ -474,8 +473,11 @@ void publishDiscovery() {
              "\"schema\":\"json\",\"command_topic\":\"" MQTT_BASE "/set\","
              "\"state_topic\":\"" MQTT_BASE "/state\",\"availability_topic\":\"" MQTT_BASE "/status\","
              "\"brightness\":true,\"supported_color_modes\":[\"brightness\"],\"effect\":true,\"effect_list\":[";
+  bool firstFx = true;
   for (uint8_t m = 0; m < NUM_MODES; m++) {
-    if (m) d += ",";
+    if (!modeEnabled(m)) continue;
+    if (!firstFx) d += ",";
+    firstFx = false;
     d += "\""; d += EFFECTS[m]; d += "\"";
   }
   d += "],\"device\":{\"identifiers\":[\"door_lights\"],\"name\":\"Door Lights\","
@@ -509,7 +511,7 @@ void publishState() {
   s += "\",\"color_mode\":\"brightness\",\"brightness\":";
   s += String(userBri);
   s += ",\"effect\":\"";
-  s += EFFECTS[mode < NUM_MODES ? mode : 1];
+  s += EFFECTS[(mode < NUM_MODES && modeEnabled(mode)) ? mode : 9];
   s += "\"}";
   if (mqtt.publish(MQTT_BASE "/state", s.c_str(), true)) stateDirty = false;
 }
@@ -699,7 +701,7 @@ void loop() {
     runLocalAnimation();
     if (millis() - lastSend >= 20) {           // send state 50x per second
       SyncMsg msg = {0xA5, mode, offset, fadeVal, breatheVal, breatheRed, slowOffset, bouncePos,
-                     (uint8_t)(lightOn ? 1 : 0), userBri, wipePos, wipeStage, updateSeq};
+                     (uint8_t)(lightOn ? 1 : 0), userBri, wipePos, wipeStage, updateSeq, hue};
       esp_now_send(broadcastAddr, (uint8_t *)&msg, sizeof(msg));
       if (otaReady) {                          // same message over Wi-Fi, reaches the follower via the router
         syncUdp.beginPacket(WiFi.broadcastIP(), SYNC_PORT);
@@ -731,6 +733,7 @@ void loop() {
       if (rxMsg.bri > 0) userBri = rxMsg.bri;
       wipePos = rxMsg.wipePos;
       wipeStage = rxMsg.wipeStage;
+      hue = rxMsg.hue;
       // "Update now" pressed on the leader: check GitHub right away (ignore the first message after start)
       if (seenUpdateSeq && rxMsg.updateSeq != updateSeq) forceUpdateCheck = true;
       updateSeq = rxMsg.updateSeq;
