@@ -487,8 +487,9 @@ void publishDiscovery() {
   mqtt.publish("homeassistant/light/" MQTT_BASE "/config", d.c_str(), true);
 
   const char *dev = ",\"availability_topic\":\"" MQTT_BASE "/status\",\"device\":{\"identifiers\":[\"door_lights\"]}}";
-  String b = "{\"name\":\"Update now\",\"unique_id\":\"door_lights_update\",\"icon\":\"mdi:update\","
-             "\"entity_category\":\"config\",\"command_topic\":\"" MQTT_BASE "/cmd\",\"payload_press\":\"update\"";
+  // "Push update": Home Assistant downloads the newest firmware to the Pi, then tells the boards to update
+  String b = "{\"name\":\"Push update\",\"unique_id\":\"door_lights_update\",\"icon\":\"mdi:upload\","
+             "\"command_topic\":\"" MQTT_BASE "/cmd\",\"payload_press\":\"push\"";
   b += dev;
   mqtt.publish("homeassistant/button/" MQTT_BASE "_update/config", b.c_str(), true);
 
