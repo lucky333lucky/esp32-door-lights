@@ -49,7 +49,7 @@
 #define FW_VERSION 0         // set by the online build; 0 = hand-uploaded copy
 #endif
 #define UPDATE_URL_BASE "https://github.com/lucky333lucky/esp32-door-lights/releases/latest/download/"
-#define UPDATE_CHECK_MS (5UL * 60UL * 1000UL)   // check for new firmware every 5 minutes
+#define UPDATE_CHECK_MS (5UL * 60UL * 1000UL)   // no longer used: updates come from the Push update button
 
 bool isLeader = true;          // loaded from the board's saved settings at startup
 String wifiSsid, wifiPass;
@@ -683,8 +683,10 @@ long fetchLatest(const char *base, String &why) {
 
 void checkForUpdate() {
   if (WiFi.status() != WL_CONNECTED) return;
-  unsigned long wait = firstCheckDone ? UPDATE_CHECK_MS : 30000UL;   // first check 30 s after start
-  if (!forceUpdateCheck && millis() - lastUpdateCheck < wait) return;
+  // Updates happen only when you press "Push update" in Home Assistant (no checking on a timer),
+  // plus one check 30 s after the board starts, as a way back if Home Assistant is ever down.
+  bool bootCheck = !firstCheckDone && millis() - lastUpdateCheck >= 30000UL;
+  if (!forceUpdateCheck && !bootCheck) return;
   forceUpdateCheck = false;
   lastUpdateCheck = millis();
   firstCheckDone = true;
