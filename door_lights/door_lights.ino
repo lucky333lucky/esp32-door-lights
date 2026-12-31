@@ -131,7 +131,7 @@ void markChanged() { stateDirty = true; saveDirty = true; lastChange = millis();
 
 // ---- Update health (shown on the board's web page and in Home Assistant) ----
 #define UPDATE_FAILS_BEFORE_RESTART 3        // failed checks in a row before the board restarts itself
-#define MIN_UPTIME_BEFORE_RESTART (60UL * 60UL * 1000UL)   // never restart more than about once an hour
+#define MIN_UPTIME_BEFORE_RESTART (15UL * 60UL * 1000UL)   // never restart more than about every 15 minutes
 uint8_t updateSeq = 0;
 bool seenUpdateSeq = false;
 bool forceUpdateCheck = false;
@@ -643,6 +643,37 @@ void noteCheck(bool ok, const String &result) {
   }
 }
 
+// Two places to fetch updates from: GitHub releases, and a copy on the repo's "firmware" branch
+// (served by different servers), so one being unreachable doesn't block updates.
+const char *UPDATE_SOURCES[] = {
+  "https://github.com/lucky333lucky/esp32-door-lights/releases/latest/download/",
+  "https://raw.githubusercontent.com/lucky333lucky/esp32-door-lights/firmware/"
+};
+
+// Read the latest version number from one source. Returns 0 and sets why on failure.
+long fetchLatest(const char *base, String &why) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(8000);
+  String url = String(base) + "version.txt";
+  if (!http.begin(client, url)) { why = "could not start"; return 0; }
+  int code = http.GET();
+  String body = (code == 200) ? http.getString() : "";
+  char tlsErr[100] = "";
+  client.lastError(tlsErr, sizeof(tlsErr));
+  http.end();
+  if (code == 200) return body.toInt();
+  if (code < 0) {
+    why = HTTPClient::errorToString(code);
+    if (tlsErr[0]) { why += ", "; why += tlsErr; }
+  } else {
+    why = "answered " + String(code);
+  }
+  return 0;
+}
+
 void checkForUpdate() {
   if (WiFi.status() != WL_CONNECTED) return;
   unsigned long wait = firstCheckDone ? UPDATE_CHECK_MS : 30000UL;   // first check 30 s after start
@@ -651,30 +682,32 @@ void checkForUpdate() {
   lastUpdateCheck = millis();
   firstCheckDone = true;
 
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(8000);
-  if (!http.begin(client, UPDATE_URL_BASE "version.txt")) { noteCheck(false, "could not start the check"); return; }
-  int code = http.GET();
-  String body = (code == 200) ? http.getString() : "";
-  http.end();
-  if (code != 200) {
-    noteCheck(false, code < 0 ? "could not reach GitHub (" + HTTPClient::errorToString(code) + ")"
-                              : "GitHub answered " + String(code));
-    return;
-  }
-  long latest = body.toInt();
-  if (latest <= FW_VERSION) { noteCheck(true, "up to date (latest is v" + String(latest) + ")"); return; }
+  String report;
+  for (const char *base : UPDATE_SOURCES) {
+    String why;
+    long latest = fetchLatest(base, why);
+    bool isRaw = strstr(base, "raw.") != nullptr;
+    const char *name = isRaw ? "copy" : "GitHub";
+    if (latest <= 0) {                          // this source failed: try the next one
+      if (report.length()) report += "; ";
+      report += String(name) + ": " + why;
+      continue;
+    }
+    if (latest <= FW_VERSION) { noteCheck(true, "up to date (latest is v" + String(latest) + ")"); return; }
 
-  FastLED.clear(true);                    // lights off while the new firmware downloads
-  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  httpUpdate.rebootOnUpdate(true);
-  t_httpUpdate_return r = httpUpdate.update(client, UPDATE_URL_BASE "firmware.bin");
-  // Only reached if the update did not install (a good update restarts the board)
-  if (r == HTTP_UPDATE_FAILED) noteCheck(false, "v" + String(latest) + " download failed (" + httpUpdate.getLastErrorString() + ")");
-  else noteCheck(true, "no update installed");
+    FastLED.clear(true);                    // lights off while the new firmware downloads
+    WiFiClientSecure client;
+    client.setInsecure();
+    httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    httpUpdate.rebootOnUpdate(true);
+    t_httpUpdate_return r = httpUpdate.update(client, String(base) + "firmware.bin");
+    // Only reached if the update did not install (a good update restarts the board)
+    if (report.length()) report += "; ";
+    report += String(name) + ": v" + String(latest) + " download failed (" + httpUpdate.getLastErrorString() + ")";
+  }
+  IPAddress ip;
+  report += WiFi.hostByName("github.com", ip) ? " [DNS ok]" : " [DNS failed]";
+  noteCheck(false, "could not update - " + report);
 }
 
 void setup() {
