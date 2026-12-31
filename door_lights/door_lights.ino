@@ -78,7 +78,8 @@ String wifiSsid, wifiPass;
 #define LEADER_STARTS_PATH true   // true = leader's strip is where the path begins; flip if it runs backwards
 #define PATH_LEN  (2 * NUM_SEGMENTS - OVERLAP_SEGMENTS)
 #define BOUNCE_SPEED  CHASE_SPEED  // mode 4: ms per step, same as the chase (lower = faster)
-#define NUM_MODES     10      // 5 = red/white/pink, 6 = red/white/red/pink, 7 = red/white/pink wipe, 9 = rainbow
+#define NUM_MODES     14      // 5 = red/white/pink, 6 = red/white/red/pink, 7 = red/white/pink wipe, 9 = rainbow,
+                              // 10 = rainbow sparkle, 11 = rainbow comets, 12 = rainbow breathe, 13 = confetti
                               // (0-4 and 8 were the red/green modes, now removed; their numbers stay unused)
 #define RAINBOW_SPEED 80      // mode 9: ms per small color step (lower = faster; about 20 s per full trip around the color wheel)
 #define WIPE_SPEED    40      // modes 7-8: ms per segment as a color fills the door (lower = faster; about 3.6 s per pass)
@@ -110,10 +111,17 @@ struct SyncMsg {
 const char *EFFECTS[NUM_MODES] = {
   "Red/green fade", "Red/green chase", "Red/green breathe", "Red/green slow chase",
   "Red/green bounce", "Red, white and pink", "Red, white, red and pink",
-  "Red, white and pink wipe", "Red/green wipe", "Rainbow"
+  "Red, white and pink wipe", "Red/green wipe", "Rainbow",
+  "Rainbow sparkle", "Rainbow comets", "Rainbow breathe", "Confetti"
 };
 // Modes that are offered (by the BOOT button and in Home Assistant)
-bool modeEnabled(uint8_t m) { return m == 9 || m == 5 || m == 6 || m == 7; }
+bool modeEnabled(uint8_t m) { return m == 5 || m == 6 || m == 7 || m >= 9; }
+
+// Random effects keep a little state per segment along the door path
+uint8_t sparkle[2 * NUM_SEGMENTS];   // mode 10: white twinkle brightness per segment
+CRGB confetti[2 * NUM_SEGMENTS];     // mode 13: colored dots that fade out
+unsigned long lastFxStep = 0;
+
 
 bool lightOn = true;
 uint8_t userBri = BRIGHTNESS;
@@ -259,7 +267,9 @@ void handleOTA() {
 void checkButton() {
   bool now = digitalRead(BUTTON_PIN);
   if (lastButton == HIGH && now == LOW && millis() - lastPress > 250) {  // debounced press
-    mode = (mode == 9) ? 5 : (mode == 5) ? 6 : (mode == 6) ? 7 : 9;   // rainbow -> red/white/pink -> red/white/red/pink -> wipe
+    // rainbow -> sparkle -> comets -> breathe -> confetti -> red/white/pink -> red/white/red/pink -> wipe -> rainbow
+    mode = (mode == 9) ? 10 : (mode == 10) ? 11 : (mode == 11) ? 12 : (mode == 12) ? 13 :
+           (mode == 13) ? 5 : (mode == 5) ? 6 : (mode == 6) ? 7 : 9;
     lastPress = millis();
     markChanged();              // let Home Assistant know about the new mode
   }
@@ -343,6 +353,30 @@ void renderStrip(CRGB *out, bool isStart, bool fromWled) {
       if (idx == 0) c = CRGB::Red;
       else if (idx == 1) { c = CRGB::Black; w = WHITE_LEVEL; }
       else { c = PINK; w = PINK_WHITE; }
+    } else if (mode == 10) {
+      // Rainbow sparkle: the flowing rainbow with random white twinkles from the real white LEDs
+      c = CHSV(hue + (p * 256) / PATH_LEN, 255, 255);
+      w = sparkle[p];
+      if (w > 40) c.nscale8(255 - w);      // let the white show through
+    } else if (mode == 11) {
+      // Rainbow comets: two color-changing comets race around the door with fading tails
+      c = CRGB::Black;
+      for (int k = 0; k < 2; k++) {
+        int head = (wipePos + k * (PATH_LEN / 2)) % PATH_LEN;
+        int behind = (head - p + PATH_LEN) % PATH_LEN;
+        if (behind < 14) {
+          CRGB t = CHSV(hue + k * 128 + behind * 6, 255, 255);
+          t.nscale8(255 - behind * 18);
+          c += t;
+        }
+      }
+    } else if (mode == 12) {
+      // Rainbow breathe: the whole door slowly fades in and out, a new color each breath
+      c = CHSV(hue * 3, 255, 255);
+      c.nscale8(breatheVal);
+    } else if (mode == 13) {
+      // Confetti: random bursts of color that pop up and fade away
+      c = confetti[p];
     } else {
       // Rainbow: the whole color wheel spread once around the door, slowly flowing
       c = CHSV(hue + (p * 256) / PATH_LEN, 255, 255);
@@ -351,6 +385,21 @@ void renderStrip(CRGB *out, bool isStart, bool fromWled) {
     int cctChip = RGB_FIRST ? s * 2 + 1 : s * 2;
     out[rgbChip] = c;
     out[cctChip] = CRGB(w, w, 0); // warm + cool white (off unless a mode asks for white)
+  }
+}
+
+// Advance the random effects (each board makes its own random, which looks the same from the street)
+void updateRandomFx() {
+  if (millis() - lastFxStep < 20) return;
+  lastFxStep = millis();
+  for (int i = 0; i < PATH_LEN; i++) {
+    sparkle[i] = (sparkle[i] > 12) ? sparkle[i] - 12 : 0;     // twinkles fade
+    confetti[i].nscale8(240);                                // dots fade
+  }
+  if (esp_random() % 3 == 0) sparkle[esp_random() % PATH_LEN] = 220;   // new twinkle
+  if (esp_random() % 2 == 0) {                                          // new confetti dot
+    int i = esp_random() % PATH_LEN;
+    confetti[i] += CRGB(CHSV(hue + (esp_random() % 64), 200, 255));
   }
 }
 
@@ -789,6 +838,7 @@ void loop() {
     }
   }
 
+  updateRandomFx();
   render();
   delay(10);
 }
