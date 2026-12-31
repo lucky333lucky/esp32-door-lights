@@ -645,7 +645,10 @@ void noteCheck(bool ok, const String &result) {
 
 // Two places to fetch updates from: GitHub releases, and a copy on the repo's "firmware" branch
 // (served by different servers), so one being unreachable doesn't block updates.
+// First choice: a copy that Home Assistant keeps on your own network (plain HTTP, no internet needed).
+#define LOCAL_UPDATE_BASE "http://192.168.1.50:8123/local/door_lights/"
 const char *UPDATE_SOURCES[] = {
+  LOCAL_UPDATE_BASE,
   "https://github.com/lucky333lucky/esp32-door-lights/releases/latest/download/",
   "https://raw.githubusercontent.com/lucky333lucky/esp32-door-lights/firmware/"
 };
@@ -654,15 +657,18 @@ const char *UPDATE_SOURCES[] = {
 long fetchLatest(const char *base, String &why) {
   WiFiClientSecure client;
   client.setInsecure();
+  WiFiClient plain;
+  bool local = strncmp(base, "http://", 7) == 0;
   HTTPClient http;
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(8000);
   String url = String(base) + "version.txt";
-  if (!http.begin(client, url)) { why = "could not start"; return 0; }
+  bool started = local ? http.begin(plain, url) : http.begin(client, url);
+  if (!started) { why = "could not start"; return 0; }
   int code = http.GET();
   String body = (code == 200) ? http.getString() : "";
   char tlsErr[100] = "";
-  client.lastError(tlsErr, sizeof(tlsErr));
+  if (!local) client.lastError(tlsErr, sizeof(tlsErr));
   http.end();
   if (code == 200) return body.toInt();
   if (code < 0) {
@@ -687,7 +693,8 @@ void checkForUpdate() {
     String why;
     long latest = fetchLatest(base, why);
     bool isRaw = strstr(base, "raw.") != nullptr;
-    const char *name = isRaw ? "copy" : "GitHub";
+    bool isLocal = strncmp(base, "http://", 7) == 0;
+    const char *name = isLocal ? "Home Assistant" : isRaw ? "copy" : "GitHub";
     if (latest <= 0) {                          // this source failed: try the next one
       if (report.length()) report += "; ";
       report += String(name) + ": " + why;
@@ -698,9 +705,11 @@ void checkForUpdate() {
     FastLED.clear(true);                    // lights off while the new firmware downloads
     WiFiClientSecure client;
     client.setInsecure();
+    WiFiClient plain;
     httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
     httpUpdate.rebootOnUpdate(true);
-    t_httpUpdate_return r = httpUpdate.update(client, String(base) + "firmware.bin");
+    t_httpUpdate_return r = isLocal ? httpUpdate.update(plain, String(base) + "firmware.bin")
+                                    : httpUpdate.update(client, String(base) + "firmware.bin");
     // Only reached if the update did not install (a good update restarts the board)
     if (report.length()) report += "; ";
     report += String(name) + ": v" + String(latest) + " download failed (" + httpUpdate.getLastErrorString() + ")";
