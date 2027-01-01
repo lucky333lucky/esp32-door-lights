@@ -26,6 +26,9 @@
 // in a browser once to type in the broker address, user name and password; they are saved on
 // the board, not in this repository. The BOOT button and the self-updates work as before.
 
+// Give each LED output a bigger buffer while Wi-Fi is on, so Wi-Fi activity
+// can't interrupt the data mid-frame (that shows up as random white spots).
+#define FASTLED_RMT_MEM_BLOCKS_NETWORK_MODE 4
 #include <FastLED.h>
 #include <WiFi.h>
 #include <esp_now.h>
@@ -57,6 +60,7 @@ String wifiSsid, wifiPass;
 
 // ---- Type your Wi-Fi details here (2.4 GHz network) ----
 #define OTA_NAME      (IS_LEADER ? "lights-leader" : "lights-follower")
+#define ONE_BOX       1       // 1 = one board drives both strips (no follower). 0 = two-board setup
 #define DDP_PORT      4048    // standard DDP port that WLED sends to
 #define DDP_TIMEOUT   3000    // ms without WLED data before going back to our own modes
 
@@ -410,7 +414,7 @@ void render() {
   // With two boards, nothing is wired to that pin, so this does no harm.
   if (IS_LEADER) renderStrip(leds2, !startsPath(), fromWled);
 
-  // Only resend when the colors change (plus once a second to clear any glitch).
+  // Only resend when the colors change (plus every quarter second to clear any glitch).
   // Fewer frames on the data wire means fewer chances for a stray white flash.
   static CRGB lastFrame[2 * NUM_ICS];
   static unsigned long lastShow = 0;
@@ -418,7 +422,7 @@ void render() {
   uint8_t bri = lightOn ? userBri : 0;     // off = everything dark, including the white LEDs
   if (memcmp(lastFrame, leds, sizeof(leds)) != 0 ||
       memcmp(lastFrame + NUM_ICS, leds2, sizeof(leds2)) != 0 || bri != lastBri ||
-      millis() - lastShow > 1000) {
+      millis() - lastShow > 250) {
     FastLED.setBrightness(bri);
     lastBri = bri;
     FastLED.show();
@@ -793,7 +797,9 @@ void loop() {
 
   if (IS_LEADER) {
     runLocalAnimation();
-    if (millis() - lastSend >= 20) {           // send state 50x per second
+    // ONE_BOX: this board drives both strips itself, so there's no follower to talk to.
+    // Not sending 100 sync packets a second keeps Wi-Fi quiet, which means fewer glitches.
+    if (!ONE_BOX && millis() - lastSend >= 20) {  // send state 50x per second
       SyncMsg msg = {0xA5, mode, offset, fadeVal, breatheVal, breatheRed, slowOffset, bouncePos,
                      (uint8_t)(lightOn ? 1 : 0), userBri, wipePos, wipeStage, updateSeq, hue};
       esp_now_send(broadcastAddr, (uint8_t *)&msg, sizeof(msg));
